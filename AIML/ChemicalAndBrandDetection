@@ -1,0 +1,231 @@
+
+# ==========================================
+# BATTERY RECOGNITION MODEL - MOBILENETV2
+# ==========================================
+
+import os, pickle, sqlite3
+import numpy as np
+import pandas as pd
+import tensorflow as tf
+import matplotlib.pyplot as plt
+
+from google.colab import drive, files
+from sklearn.preprocessing import LabelEncoder
+from tensorflow.keras.applications import MobileNetV2
+from tensorflow.keras.applications.mobilenet_v2 import preprocess_input
+from tensorflow.keras.layers import Dense, GlobalAveragePooling2D, Dropout
+from tensorflow.keras.models import Model
+from tensorflow.keras.preprocessing import image
+
+# 1. CONNECT GOOGLE DRIVE
+drive.mount('/content/drive')
+
+IMAGE_FOLDER = "/content/drive/MyDrive/Colab Notebooks/CV_Project_Images"
+CSV_PATH = os.path.join(IMAGE_FOLDER, "battery_labels.csv")
+MODEL_PATH = os.path.join(IMAGE_FOLDER, "battery_model.keras")
+ENCODER_PATH = os.path.join(IMAGE_FOLDER, "battery_encoders.pkl")
+DATABASE_PATH = os.path.join(IMAGE_FOLDER, "battery_database.db")
+
+# 2. LOAD IMAGE LABELS
+df = pd.read_csv(CSV_PATH)
+
+df = df.dropna(subset=["image", "brand", "chemistry", "size", "split"])
+df = df[df["image"].apply(lambda x: os.path.isfile(os.path.join(IMAGE_FOLDER, x)))]
+
+train_df = df[df["split"].str.lower() == "training"].copy()
+test_df = df[df["split"].str.lower() == "testing"].copy()
+
+# Encode battery labels
+brand_encoder = LabelEncoder()
+chem_encoder = LabelEncoder()
+size_encoder = LabelEncoder()
+
+for column, encoder in [
+    ("brand", brand_encoder),
+    ("chemistry", chem_encoder),
+    ("size", size_encoder)
+]:
+    encoder.fit(df[column])
+    train_df[column + "_label"] = encoder.transform(train_df[column])
+    test_df[column + "_label"] = encoder.transform(test_df[column])
+
+with open(ENCODER_PATH, "wb") as f:
+    pickle.dump([brand_encoder, chem_encoder, size_encoder], f)
+
+print("Training images:", len(train_df))
+print("Testing images:", len(test_df))
+
+if train_df.empty or test_df.empty:
+    raise ValueError("Training or testing dataset is empty.")
+
+# 3. PREPARE IMAGE DATASETS
+IMG_SIZE = 224
+BATCH_SIZE = 16
+
+def load_image(row):
+    path = os.path.join(IMAGE_FOLDER, row["image"])
+    img = image.load_img(path, target_size=(IMG_SIZE, IMG_SIZE))
+    img = preprocess_input(image.img_to_array(img))
+
+    labels = {
+        "brand_output": row["brand_label"],
+        "chemistry_output": row["chemistry_label"],
+        "size_output": row["size_label"]
+    }
+
+    return img, labels
+
+
+def create_dataset(data):
+    def generator():
+        for _, row in data.iterrows():
+            yield load_image(row)
+
+    dataset = tf.data.Dataset.from_generator(
+        generator,
+        output_signature=(
+            tf.TensorSpec((224, 224, 3), tf.float32),
+            {
+                "brand_output": tf.TensorSpec((), tf.int32),
+                "chemistry_output": tf.TensorSpec((), tf.int32),
+                "size_output": tf.TensorSpec((), tf.int32)
+            }
+        )
+    )
+
+    return dataset.batch(BATCH_SIZE).prefetch(tf.data.AUTOTUNE)
+
+
+train_dataset = create_dataset(train_df)
+test_dataset = create_dataset(test_df)
+
+# 4. BUILD MOBILENETV2 MODEL
+base_model = MobileNetV2(
+    weights="imagenet",
+    include_top=False,
+    input_shape=(224, 224, 3)
+)
+
+base_model.trainable = False
+
+inputs = tf.keras.Input(shape=(224, 224, 3))
+x = base_model(inputs, training=False)
+x = GlobalAveragePooling2D()(x)
+x = Dropout(0.3)(x)
+x = Dense(256, activation="relu")(x)
+
+outputs = {
+    "brand_output": Dense(len(brand_encoder.classes_), activation="softmax")(x),
+    "chemistry_output": Dense(len(chem_encoder.classes_), activation="softmax")(x),
+    "size_output": Dense(len(size_encoder.classes_), activation="softmax")(x)
+}
+
+model = Model(inputs, outputs)
+
+model.compile(
+    optimizer="adam",
+    loss="sparse_categorical_crossentropy",
+    metrics=["accuracy"]
+)
+
+model.summary()
+
+# 5. TRAIN MODEL
+history = model.fit(
+    train_dataset,
+    validation_data=test_dataset,
+    epochs=15
+)
+
+model.save(MODEL_PATH)
+print("Model training completed and saved!")
+
+# 6. EVALUATE MODEL
+results = model.evaluate(test_dataset, return_dict=True)
+
+for name in ["brand_output", "chemistry_output", "size_output"]:
+    print(name, "accuracy:", f"{results[name + '_accuracy']:.2%}")
+
+# Plot training and testing accuracy
+for name in ["brand_output", "chemistry_output", "size_output"]:
+    plt.plot(history.history[name + "_accuracy"], label="Training")
+    plt.plot(history.history["val_" + name + "_accuracy"], label="Testing")
+    plt.title(name)
+    plt.xlabel("Epoch")
+    plt.ylabel("Accuracy")
+    plt.legend()
+    plt.show()
+
+# 7. CREATE BATTERY DATABASE
+conn = sqlite3.connect(DATABASE_PATH)
+
+conn.execute("""
+CREATE TABLE IF NOT EXISTS batteries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    image_name TEXT,
+    brand TEXT,
+    chemistry TEXT,
+    battery_size TEXT,
+    brand_confidence REAL,
+    chemistry_confidence REAL,
+    size_confidence REAL,
+    prediction_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+)
+""")
+
+conn.commit()
+
+# 8. PREDICT NEW BATTERY IMAGES
+def predict_battery(path):
+
+    img = image.load_img(path, target_size=(224, 224))
+    img = preprocess_input(image.img_to_array(img))
+    img = np.expand_dims(img, axis=0)
+
+    predictions = model.predict(img, verbose=0)
+
+    brand = predictions["brand_output"][0]
+    chem = predictions["chemistry_output"][0]
+    size = predictions["size_output"][0]
+
+    brand_idx = np.argmax(brand)
+    chem_idx = np.argmax(chem)
+    size_idx = np.argmax(size)
+
+    result = (
+        brand_encoder.inverse_transform([brand_idx])[0],
+        chem_encoder.inverse_transform([chem_idx])[0],
+        size_encoder.inverse_transform([size_idx])[0]
+    )
+
+    confidence = (
+        float(brand[brand_idx]),
+        float(chem[chem_idx]),
+        float(size[size_idx])
+    )
+
+    print("\nBATTERY IDENTIFICATION")
+    print("----------------------")
+    print("Brand:", result[0], f"({confidence[0]:.1%})")
+    print("Chemistry:", result[1], f"({confidence[1]:.1%})")
+    print("Size:", result[2], f"({confidence[2]:.1%})")
+
+    conn.execute("""
+        INSERT INTO batteries
+        (image_name, brand, chemistry, battery_size,
+         brand_confidence, chemistry_confidence, size_confidence)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    """, (os.path.basename(path), *result, *confidence))
+
+    conn.commit()
+
+# 9. UPLOAD AND IDENTIFY BATTERIES
+uploaded = files.upload()
+
+for filename in uploaded:
+    display(image.load_img(filename))
+    predict_battery(filename)
+
+conn.close()
+
+print("\nBattery identification complete!")
