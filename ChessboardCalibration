@@ -1,0 +1,144 @@
+import cv2 as cv
+import numpy as np
+import matplotlib.pyplot as plt
+import glob #Python module used to find files and directories
+import os
+
+#CALIBRATION - CHESSBOARD |||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||
+
+#1 - PARAMETERS & OBJECT POINT SETUP
+
+SQUARE_SIZE = 25.0  # Square size in mm
+
+# Prepare 3D points for (6, 9) inner corner orientation
+objp_6_9 = np.zeros((6 * 9, 3), np.float32)
+objp_6_9[:, :2] = np.mgrid[0:6, 0:9].T.reshape(-1, 2) * SQUARE_SIZE
+
+# Prepare 3D points for (9, 6) inner corner orientation
+objp_9_6 = np.zeros((9 * 6, 3), np.float32)
+objp_9_6[:, :2] = np.mgrid[0:9, 0:6].T.reshape(-1, 2) * SQUARE_SIZE
+
+objpoints = []  # 3D real-world points
+imgpoints = []  # 2D image plane points
+
+# Sub-pixel corner refinement criteria
+criteria = (cv.TERM_CRITERIA_EPS + cv.TERM_CRITERIA_MAX_ITER, 30, 0.001)
+
+#2 - LOADING & PROCESSING IMAGES =====================================================================
+folder_path = r"C:\Users\sjteb\CV Project - Calibration Images"
+
+if not os.path.exists(folder_path):
+    print(f"Error: Path does not exist: {folder_path}", flush=True)
+    images = []
+else:
+    images = [
+        os.path.join(folder_path, f) for f in os.listdir(folder_path)
+        if f.lower().endswith(('.jpg', '.jpeg', '.png'))
+    ]
+
+total_imgs = len(images)
+print(f"Found {total_imgs} images. Processing calibration...\n", flush=True)
+
+for i, fname in enumerate(images, 1):
+    base_name = os.path.basename(fname)
+    img = cv.imread(fname)
+    if img is None:
+        print(f"[{i}/{total_imgs}] Could not read: {base_name}", flush=True)
+        continue
+
+    gray = cv.cvtColor(img, cv.COLOR_BGR2GRAY)
+
+    # 1. Resize down to max 800px for fast corner search
+    h, w = gray.shape[:2]
+    scale = 800.0 / max(h, w)
+    small_gray = cv.resize(gray, (0, 0), fx=scale, fy=scale)
+
+    # 2. Fast corner search checking (6, 9) first
+    ret, corners = cv.findChessboardCorners(small_gray, (6, 9), cv.CALIB_CB_FAST_CHECK)
+    matched_objp = objp_6_9
+
+    # Try rotated (9, 6) if (6, 9) fails
+    if not ret:
+        ret, corners = cv.findChessboardCorners(small_gray, (9, 6), cv.CALIB_CB_FAST_CHECK)
+        matched_objp = objp_9_6
+
+    if ret:
+        # 3. Scale corner points back up to original image dimensions
+        corners = corners / scale
+
+        # 4. Refine corners to sub-pixel accuracy on original full-res image
+        corners_sub = cv.cornerSubPix(gray, corners, (11, 11), (-1, -1), criteria)
+
+        objpoints.append(matched_objp)
+        imgpoints.append(corners_sub)
+        print(f"[{i}/{total_imgs}] Corners detected: {base_name}", flush=True)
+    else:
+        print(f"[{i}/{total_imgs}] Corners NOT found: {base_name}", flush=True)
+        
+#3 - CAMERA CALIBRATION ==================================================================================
+
+if len(objpoints) > 0:
+    # Calibrate camera parameters using collected 3D-2D correspondences
+    ret, mtx, dist, rvecs, tvecs = cv.calibrateCamera(
+        objpoints, imgpoints, gray.shape[::-1], None, None
+    )
+
+    # Print intrinsic matrix and distortion coefficients
+    print("\n" + "="*50)
+    print("Calibration RMS:", ret)
+    print("="*50)
+    print("\nCamera Matrix - Intrinsic Parameters:\n", mtx)
+    print("\nDistortion Coefficients:\n", dist)
+
+    # Save calibration matrix & distortion coefficients to disk
+    np.savez(r"C:\Users\sjteb\camera_calib.npz", mtx=mtx, dist=dist)
+    print("\nSaved parameters to file")
+          
+#4 - RE-PROJECTION ERROR EVALUATION ==================================================================
+          
+    # Evaluate calibration accuracy across all images
+    mean_error = 0
+    for i in range(len(objpoints)):
+        imgpoints2, _ = cv.projectPoints(objpoints[i], rvecs[i], tvecs[i], mtx, dist)
+        
+        # Reshape both point sets to (N, 2) to match data types
+        pts1 = imgpoints[i].reshape(-1, 2)
+        pts2 = imgpoints2.reshape(-1, 2)
+        
+        error = cv.norm(pts1, pts2, cv.NORM_L2) / len(pts2)
+        mean_error += error
+
+    total_error = mean_error / len(objpoints)
+    print(f"\nMean Re-projection Error: {total_error:.4f} pixels")
+
+#5 - UNDISTORT A SAMPLE IMAGE =======================================================================
+    
+    # Undistort the first image in the dataset
+    img = cv.imread(images[0])
+    h, w = img.shape[:2]
+
+    # Refine camera matrix to control black borders (1 = keep all pixels, 0 = crop)
+    newcameramtx, roi = cv.getOptimalNewCameraMatrix(mtx, dist, (w, h), 1, (w, h))
+
+    # Correct image distortion
+    dst = cv.undistort(img, mtx, dist, None, newcameramtx)
+
+    # Convert OpenCV BGR channel ordering to RGB for Matplotlib
+    img_rgb = cv.cvtColor(img, cv.COLOR_BGR2RGB)
+    dst_rgb = cv.cvtColor(dst, cv.COLOR_BGR2RGB)
+
+    # Display original and undistorted results side-by-side
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+    axes[0].imshow(img_rgb)
+    axes[0].set_title("Original Image (Distorted)")
+    axes[0].axis("off")
+
+    axes[1].imshow(dst_rgb)
+    axes[1].set_title("Undistorted Image")
+    axes[1].axis("off")
+
+    plt.tight_layout()
+    plt.show()
+
+else:
+    print("No valid calibration patterns were detected.")
