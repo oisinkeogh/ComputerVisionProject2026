@@ -1,0 +1,158 @@
+import cv2 as cv
+import numpy as np
+import os
+
+# ==========================================
+# 1. SETUP & PARAMETERS
+# ==========================================
+SQUARE_SIZE_MM = 25.0        # Physical size of 1 chessboard square in mm
+CHECKERBOARD_INNER = (6, 9)  # Inner corners pattern (or 9, 6)
+
+# Set to your working USB camera index (e.g., 1)
+CAMERA_INDEX = 1
+
+# Load saved calibration parameters
+calib_path = r"C:\Users\sjteb\camera_calib.npz"
+if not os.path.exists(calib_path):
+    raise FileNotFoundError(f"Cannot find '{calib_path}'. Run calibration script first!")
+
+calib_data = np.load(calib_path)
+mtx = calib_data["mtx"]
+dist = calib_data["dist"]
+
+# Initialize USB camera with DirectShow flag for fast Windows connectivity
+cap = cv.VideoCapture(CAMERA_INDEX, cv.CAP_DSHOW)
+
+# Request 1080p stream from USB camera (falls back to native camera resolution if unsupported)
+cap.set(cv.CAP_PROP_FRAME_WIDTH, 1920)
+cap.set(cv.CAP_PROP_FRAME_HEIGHT, 1080)
+
+if not cap.isOpened():
+    raise RuntimeError(f"Could not open USB camera at index {CAMERA_INDEX}")
+
+print("Starting Live USB Stream... Press 'q' or 'Esc' to exit.\n")
+
+# Grab first frame to pre-compute undistortion mapping (boosts live FPS)
+ret, frame = cap.read()
+if not ret:
+    raise RuntimeError("Could not grab frame from USB camera.")
+
+h, w = frame.shape[:2]
+newcameramtx, roi = cv.getOptimalNewCameraMatrix(mtx, dist, (w, h), 1, (w, h))
+mapx, mapy = cv.initUndistortRectifyMap(mtx, dist, None, newcameramtx, (w, h), cv.CV_32FC1)
+
+# ==========================================
+# 2. LIVE MEASUREMENT LOOP
+# ==========================================
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        print("Failed to capture stream frame.")
+        break
+
+    # Fast undistortion using pre-computed map
+    undistorted = cv.remap(frame, mapx, mapy, cv.INTER_LINEAR)
+    gray = cv.cvtColor(undistorted, cv.COLOR_BGR2GRAY)
+
+    # 1. Downscale image to locate chessboard without frame rate drop
+    scale = 640.0 / max(h, w)
+    small_gray = cv.resize(gray, (0, 0), fx=scale, fy=scale)
+
+    ret_cb, corners = cv.findChessboardCorners(small_gray, CHECKERBOARD_INNER, cv.CALIB_CB_FAST_CHECK)
+    if not ret_cb:
+        ret_cb, corners = cv.findChessboardCorners(small_gray, (CHECKERBOARD_INNER[1], CHECKERBOARD_INNER[0]), cv.CALIB_CB_FAST_CHECK)
+
+    if ret_cb:
+        # Scale corners back to full frame & refine position
+        corners = corners / scale
+        criteria = (cv.TERM_CRITERIA_EPS + cv.TERM_CRITERIA_MAX_ITER, 30, 0.001)
+        corners_sub = cv.cornerSubPix(gray, corners, (11, 11), (-1, -1), criteria)
+
+        # Compute millimeter-to-pixel scale factor
+        pts = corners_sub.reshape(-1, 2)
+        dist_px = np.mean(np.linalg.norm(pts[:-1] - pts[1:], axis=1))
+        mm_per_pixel = SQUARE_SIZE_MM / dist_px
+
+        # Draw target corners on feed
+        cv.drawChessboardCorners(undistorted, CHECKERBOARD_INNER, corners_sub, ret_cb)
+
+        # 2. Preprocess & threshold for battery contours
+        blur = cv.GaussianBlur(gray, (7, 7), 0)
+        _, thresh = cv.threshold(blur, 0, 255, cv.THRESH_BINARY_INV + cv.THRESH_OTSU)
+        contours, _ = cv.findContours(thresh, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
+
+        # Chessboard area boundaries
+        cb_x_min, cb_y_min = np.min(pts, axis=0)
+        cb_x_max, cb_y_max = np.max(pts, axis=0)
+
+        # 3. Measure detected batteries
+        battery_count = 0
+        for cnt in contours:
+            if cv.contourArea(cnt) < 2000:  # Noise threshold
+                continue
+
+            rect = cv.minAreaRect(cnt)
+            (cx, cy), (w_px, h_px), angle = rect
+
+            # Ignore contours located inside the reference chessboard region
+            if cb_x_min <= cx <= cb_x_max and cb_y_min <= cy <= cb_y_max:
+                continue
+
+            battery_count += 1
+
+            # Convert dimensions to mm
+            dim1_mm = w_px * mm_per_pixel
+            dim2_mm = h_px * mm_per_pixel
+            length_mm = max(dim1_mm, dim2_mm)
+            width_mm = min(dim1_mm, dim2_mm)
+
+            # Draw bounding box and dimension callout
+            box = cv.boxPoints(rect)
+            box = np.intp(box)
+            cv.drawContours(undistorted, [box], 0, (0, 255, 0), 2)
+
+            cv.putText(
+                undistorted,
+                f"{length_mm:.1f}mm x {width_mm:.1f}mm",
+                (int(cx - 90), int(cy)),
+                cv.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (0, 0, 255),
+                2
+            )
+
+        # Header status display
+        cv.putText(
+            undistorted,
+            f"Scale: {mm_per_pixel:.4f} mm/px | Objects Measured: {battery_count}",
+            (20, 40),
+            cv.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (255, 255, 0),
+            2
+        )
+        
+        # Display binary threshold window (COMMENTED OUT TO PREVENT GRAINY DEBUG WINDOW)
+        # cv.imshow("Binary Threshold Mask (Computer Vision View)", thresh)
+        
+    else:
+        cv.putText(
+            undistorted,
+            "CHESSBOARD NOT DETECTED - Place paper target in view",
+            (20, 40),
+            cv.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 0, 255),
+            2
+        )
+
+    # Main live feed window
+    cv.imshow("Live Battery Measurement Feed", undistorted)
+
+    # Press 'q' or Esc to close video stream
+    key = cv.waitKey(1) & 0xFF
+    if key == 27 or key == ord('q'):
+        break
+
+cap.release()
+cv.destroyAllWindows()
